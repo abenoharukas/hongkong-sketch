@@ -30,6 +30,8 @@ import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter
 from scipy import ndimage
 
+Image.MAX_IMAGE_PIXELS = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
@@ -68,15 +70,18 @@ def assemble(dirname):
     if missing:
         raise SystemExit(f"missing windows: {missing}")
 
-    step = WIN - OVERLAP
-    width = cols * step + OVERLAP
-    height = rows * step + OVERLAP
+    first = Image.open(files[(0, 0)])
+    win_w, win_h = first.size
+    step_x = win_w - OVERLAP
+    step_y = win_h - OVERLAP
+    width = cols * step_x + OVERLAP
+    height = rows * step_y + OVERLAP
     plate = Image.new("RGB", (width, height))
     for (i, j), path in sorted(files.items()):
         image = Image.open(path).convert("RGB")
-        if image.size != (WIN, WIN):
-            image = image.resize((WIN, WIN), Image.LANCZOS)
-        plate.paste(image, (i * step, j * step))
+        if image.size != (win_w, win_h):
+            image = image.resize((win_w, win_h), Image.LANCZOS)
+        plate.paste(image, (i * step_x, j * step_y))
     return plate, (cols, rows)
 
 
@@ -85,14 +90,15 @@ def seam_report(plate, cols, rows):
     disagree; if the numbers sit near the picture's own contrast, they agree."""
     px = plate.load()
     width, height = plate.size
-    step = WIN - OVERLAP
+    step_x = width // cols
+    step_y = height // rows
     out = []
     for i in range(1, cols):
-        x = i * step
+        x = i * step_x
         diffs = [abs(px[x, y][0] - px[x - 1, y][0]) for y in range(0, height, 3)]
         out.append(("v", x, sum(diffs) / len(diffs)))
     for j in range(1, rows):
-        y = j * step
+        y = j * step_y
         diffs = [abs(px[x, y][0] - px[x, y - 1][0]) for x in range(0, width, 3)]
         out.append(("h", y, sum(diffs) / len(diffs)))
     # Interior reference: mean neighbour difference well away from any seam.
@@ -418,7 +424,7 @@ def tilt_shift(image, amount=1.0):
     return Image.composite(blurred, image, mask)
 
 
-def pyramid(image, out_dir, tile=TILE, overlap=1):
+def pyramid(image, out_dir, tile=TILE, overlap=1, fmt="webp", quality=92, lossless=False):
     """Deep-zoom levels, parent pixel = mean of its four children.
 
     Every tile is saved `overlap` pixels larger on each side, carrying a sliver
@@ -432,6 +438,10 @@ def pyramid(image, out_dir, tile=TILE, overlap=1):
     levels = 0
     while (width >> levels) > tile or (height >> levels) > tile:
         levels += 1
+    ext = "webp" if fmt.lower() == "webp" else "png"
+    save_kw = {"format": "WEBP", "method": 4, "lossless": lossless} if ext == "webp" else {"format": "PNG"}
+    if ext == "webp" and not lossless:
+        save_kw["quality"] = quality
     for level in range(levels + 1):
         factor = 1 << (levels - level)
         sw = max(1, -(-width // factor))
@@ -447,33 +457,98 @@ def pyramid(image, out_dir, tile=TILE, overlap=1):
             for tx in range(cols):
                 box = (tx * tile, ty * tile, tx * tile + tile + 2 * overlap,
                        ty * tile + tile + 2 * overlap)
-                padded.crop(box).save(os.path.join(folder, "%d_%d.png" % (tx, ty)))
+                padded.crop(box).save(os.path.join(folder, f"{tx}_{ty}.{ext}"), **save_kw)
     return levels, width, height
 
 
-def write_page(levels, width, height, bg):
+def reconstruct_from_tiles(tiles_dir, out_path, tile=TILE, overlap=1):
+    """Stitch the highest zoom level in a tile pyramid back into a full image."""
+    zdirs = [d for d in os.listdir(tiles_dir) if re.fullmatch(r"z\d+", d)]
+    if not zdirs:
+        raise SystemExit(f"no z* directories found in {tiles_dir}")
+    max_z = max(int(d[1:]) for d in zdirs)
+    folder = os.path.join(tiles_dir, f"z{max_z}")
+    found = {}
+    for name in os.listdir(folder):
+        m = re.fullmatch(r"(\d+)_(\d+)\.(webp|png|jpg)", name)
+        if m:
+            found[(int(m.group(1)), int(m.group(2)))] = os.path.join(folder, name)
+    if not found:
+        raise SystemExit(f"no tiles found in {folder}")
+    cols = max(tx for tx, _ in found) + 1
+    rows = max(ty for _, ty in found) + 1
+    canvas = Image.new("RGB", (cols * tile, rows * tile))
+    for (tx, ty), path in sorted(found.items()):
+        im = Image.open(path).convert("RGB")
+        core = im.crop((overlap, overlap, overlap + tile, overlap + tile))
+        canvas.paste(core, (tx * tile, ty * tile))
+    canvas.save(out_path)
+    print(f"reconstructed {out_path} ({canvas.size[0]}x{canvas.size[1]}) from {folder} ({len(found)} tiles)")
+
+
+def write_page(levels, width, height, bg, ext="webp", plate_dir=None):
     path = os.path.join(HERE, "map.html")
     src = open(path).read()
-    meta = (
-        "const meta = {\n"
-        '  dir: "tiles",\n'
-        f"  tileSize: {TILE},\n"
-        "  tileOverlap: 1,\n"
-        f"  maxLevel: {levels},\n"
-        f"  width: {width},\n"
-        f"  height: {height},\n"
-        f"  focusX: {width // 2},\n"
-        f"  focusY: {height // 2},\n"
-        "  maxScale: 8,\n"
-        f'  bg: "rgb({bg[0]},{bg[1]},{bg[2]})",\n'
-        f'  version: "{VERSION}"\n'
-        "};"
-    )
+    lines = [
+        "const meta = {",
+        '  dir: "tiles",',
+    ]
+    if plate_dir:
+        lines.append(f'  plateDir: "{plate_dir}",')
+    lines.extend([
+        f'  ext: "{ext}",',
+        f"  tileSize: {TILE},",
+        "  tileOverlap: 1,",
+        f"  maxLevel: {levels},",
+        f"  width: {width},",
+        f"  height: {height},",
+        f"  focusX: {width // 2},",
+        f"  focusY: {height // 2},",
+        "  maxScale: 8,",
+        f'  bg: "rgb({bg[0]},{bg[1]},{bg[2]})",',
+        f'  version: "{VERSION}"',
+        "};",
+    ])
+    meta = "\n".join(lines)
     src = re.sub(r"const meta = \{.*?\n\};", meta, src, count=1, flags=re.S)
     open(path, "w").write(src)
 
 
 def main():
+    reconstruct = _arg("--reconstruct")
+    if reconstruct:
+        out_path = _arg("--out")
+        if not out_path:
+            raise SystemExit("--reconstruct requires --out <path>")
+        reconstruct_from_tiles(reconstruct, out_path)
+        return
+
+    tiles_only = _arg("--tiles-only")
+    if tiles_only:
+        art = Image.open(tiles_only).convert("RGB")
+        bg_arg = _arg("--bg")
+        bg = tuple(int(v) for v in bg_arg.split(",")) if bg_arg else (119, 170, 187)
+        fmt = _arg("--format", "webp").lower()
+        quality = int(_arg("--quality", "94"))
+        lossless = "--lossless" in sys.argv
+        out_dir = _arg("--out-dir", os.path.join(HERE, "tiles"))
+        levels, width, height = pyramid(art, out_dir, fmt=fmt, quality=quality, lossless=lossless)
+        plate_tiles_src = _arg("--plate-tiles")
+        plate_dir_name = None
+        if plate_tiles_src:
+            plate_img = Image.open(plate_tiles_src).convert("RGB")
+            plate_q = int(_arg("--plate-quality", "88"))
+            p_dir = os.path.join(HERE, "plate-tiles")
+            pyramid(plate_img, p_dir, fmt=fmt, quality=plate_q, lossless=False)
+            plate_dir_name = "plate-tiles"
+            print(f"plate-tiles {plate_img.size[0]}x{plate_img.size[1]}  levels 0..{levels}  fmt {fmt} q={plate_q}")
+        elif os.path.isdir(os.path.join(HERE, "plate-tiles")):
+            plate_dir_name = "plate-tiles"
+        if "--no-page" not in sys.argv:
+            write_page(levels, width, height, bg, ext=fmt, plate_dir=plate_dir_name)
+        print(f"tiles {width}x{height}  levels 0..{levels}  fmt {fmt} q={quality}  bg {bg}  version {VERSION}")
+        return
+
     plate_dir = _arg("--plate", os.path.join(HERE, "source", "plate"))
     check_only = "--check" in sys.argv
     px = int(_arg("--px", PX))
@@ -492,7 +567,11 @@ def main():
 
     plate, water, water_mask = water_fill(plate)
     print(f"  water fill {water}")
-    plate.save(os.path.join(HERE, "plate.png"))
+    out_plate = _arg("--out-plate", os.path.join(HERE, "plate.png"))
+    plate.save(out_plate)
+    print(f"  wrote {out_plate}")
+    if "--plate-only" in sys.argv:
+        return
     redraw = _arg("--redraw")
     if redraw:
         box = tuple(int(v) for v in _arg("--logo-box", "0,0,0,0").split(","))

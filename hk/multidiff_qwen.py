@@ -120,10 +120,18 @@ def pick_dtype(name, device):
     return {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[name]
 
 
-def pipeline(device, dtype, want, lora=None, lora_scale=1.0):
+def _mem_str(device):
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        return f"cuda {torch.cuda.memory_allocated() / 2**30:.1f} GB"
+    if str(device).startswith("mps") and torch.backends.mps.is_available():
+        return f"mps {torch.mps.current_allocated_memory() / 2**30:.1f} GB"
+    return str(device)
+
+
+def pipeline(device, dtype, want, model_path=MODEL, lora=None, lora_scale=1.0):
     """A pipeline holding only the components `want` names, so the 17.5 GB text
     encoder and the 14.2 GB transformer never have to be resident together."""
-    path = MODEL
+    path = model_path
     processor = Qwen3VLProcessor.from_pretrained(os.path.join(path, "processor"))
     scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(os.path.join(path, "scheduler"))
     sigmas = json.load(open(os.path.join(path, "model_index.json")))["sample_sigmas"]
@@ -166,11 +174,11 @@ def stage_cond(args, region):
     todo = sorted({w for off in offsets for w in window_grid(width, height, off)})
     print(f"region {width}x{height} at {x0},{y0}: {len(todo)} distinct windows", flush=True)
 
-    pipe = pipeline(device, dtype, "cond")
-    print(f"text encoder on {device} {dtype} in {torch.mps.driver_allocated_memory() / 2**30:.1f} GB"
-          if device == "mps" else "loaded", flush=True)
+    pipe = pipeline(device, dtype, "cond", model_path=args.model)
+    print(f"text encoder on {device} {dtype} ({_mem_str(device)})", flush=True)
 
     t0 = time.time()
+    done = 0
     for i, (x, y) in enumerate(todo):
         cache = os.path.join(args.work, f"cond_{x}_{y}.pt")
         if os.path.exists(cache) and not args.force:
@@ -188,11 +196,13 @@ def stage_cond(args, region):
         tokens = pipe._encode_vae_image(vae_image, None)
         cond = pipe._pack_latents(tokens, 1, tokens.shape[1],
                                   tokens.shape[3], tokens.shape[4])
-        torch.save({"embeds": embeds.half().cpu(),
+        save_dtype = dtype if dtype in (torch.float16, torch.bfloat16) else torch.float16
+        torch.save({"embeds": embeds.to(save_dtype).cpu(),
                     "mask": None if mask is None else mask.cpu(),
-                    "img_mask": img_mask.cpu(), "cond": cond.half().cpu()},
+                    "img_mask": img_mask.cpu(), "cond": cond.to(save_dtype).cpu()},
                    os.path.join(args.work, f"cond_{x}_{y}.pt"))
-        per = (time.time() - t0) / (i + 1)
+        done += 1
+        per = (time.time() - t0) / done
         print(f"  window {i + 1}/{len(todo)} at {x},{y}  {per:.1f}s  "
               f"eta {per * (len(todo) - i - 1) / 60:.1f} min", flush=True)
 
@@ -272,7 +282,8 @@ def target_mask(blob):
 def stage_sample(args, region):
     x0, y0, width, height = region
     device, dtype = args.device, pick_dtype(args.dtype, args.device)
-    pipe = pipeline(device, dtype, "sample", args.lora, args.lora_scale)
+    pipe = pipeline(device, dtype, "sample", model_path=args.model,
+                    lora=args.lora, lora_scale=args.lora_scale)
     torch.manual_seed(args.seed)
 
     n = cells(WINDOW)
@@ -318,7 +329,7 @@ def stage_sample(args, region):
         lat = lat + step
         # every step is saved, so an interrupted run resumes instead of restarting
         torch.save({"lat": lat.cpu(), "step": i + 1}, state)
-        per = (time.time() - t0) / (i + 1)
+        per = (time.time() - t0) / (i + 1 - start)
         print(f"  step {i + 1}/{len(timesteps)}  {len(grid)} windows  {per:.1f}s/step  "
               f"eta {per * (len(timesteps) - i - 1) / 60:.1f} min", flush=True)
 
@@ -354,15 +365,17 @@ def control(pipe, args, region, timesteps, sigmas):
     save(pipe, canvas, width, height, args.out.replace(".png", "_control.png"), args.tile, args.overlap)
 
 
-def cell_weight(n, ramp):
+def cell_weight(n, ramp, left=True, right=True):
     """Per-cell blend weight: 1 in the middle, cosine down to 0 over `ramp`
-    cells at each edge. Upsampled to pixels with a plain repeat."""
+    cells at each interior edge; canvas outer edges stay 1 to avoid grey borders."""
     w = torch.ones(n, dtype=torch.float32)
     r = min(ramp, n // 2)
     if r > 0:
         t = torch.linspace(0, math.pi / 2, r)
-        w[:r] = torch.sin(t) ** 2
-        w[-r:] = torch.flip(torch.sin(t) ** 2, dims=[0])
+        if left:
+            w[:r] = torch.sin(t) ** 2
+        if right:
+            w[-r:] = torch.flip(torch.sin(t) ** 2, dims=[0])
     return w
 
 
@@ -385,17 +398,19 @@ def decode_tiled(vae, lat, tile=32, overlap=8):
             if out is None:
                 out = torch.zeros((1, 3, hc * CELL, wc * CELL), device=px.device, dtype=px.dtype)
                 wsum = torch.zeros((1, 1, hc * CELL, wc * CELL), device=px.device, dtype=px.dtype)
-            wy = cell_weight(y2 - y1, overlap // 2).repeat_interleave(CELL).to(px.device, px.dtype)
-            wx = cell_weight(x2 - x1, overlap // 2).repeat_interleave(CELL).to(px.device, px.dtype)
+            wy = cell_weight(y2 - y1, overlap // 2, left=(y1 > 0), right=(y2 < hc)).repeat_interleave(CELL).to(px.device, px.dtype)
+            wx = cell_weight(x2 - x1, overlap // 2, left=(x1 > 0), right=(x2 < wc)).repeat_interleave(CELL).to(px.device, px.dtype)
             w = (wy[:, None] * wx[None, :])[None, None]
             w = w[..., :px.shape[2], :px.shape[3]]
             out[:, :, y1 * CELL:y1 * CELL + px.shape[2], x1 * CELL:x1 * CELL + px.shape[3]] += px * w
             wsum[:, :, y1 * CELL:y1 * CELL + px.shape[2], x1 * CELL:x1 * CELL + px.shape[3]] += w
             done += 1
-            if torch.backends.mps.is_available():
+            if str(px.device).startswith("mps") and torch.backends.mps.is_available():
                 torch.mps.empty_cache()
+            elif str(px.device).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
             print(f"  decode tile {done}/{total} at cell {x1},{y1}  "
-                  f"mps {torch.mps.current_allocated_memory() / 2**30:.1f} GB", flush=True)
+                  f"{_mem_str(px.device)}", flush=True)
     return out / wsum.clamp(min=1e-6)
 
 
@@ -417,7 +432,7 @@ def stage_decode(args, region):
     """Nothing but the VAE: finish an already-sampled canvas from its state
     file. The transformer is 13 GB and the decode does not need it."""
     x0, y0, width, height = region
-    pipe = pipeline(args.device, pick_dtype(args.dtype, args.device), "decode")
+    pipe = pipeline(args.device, pick_dtype(args.dtype, args.device), "decode", model_path=args.model)
     if args.decode_dtype == "fp16":
         pipe.vae.to(torch.float16)
     blob = torch.load(args.out + ".state.pt", weights_only=False)
@@ -470,6 +485,7 @@ def main():
     ap.add_argument("--control", action="store_true", help="also run the per-window baseline")
     ap.add_argument("--audit", action="store_true",
                     help="measure neighbour disagreement on the last step (A)")
+    ap.add_argument("--model", default=MODEL, help="local directory of Qwen-Image-2.1-Turbo")
     ap.add_argument("--lora", default=None, help="style LoRA: local path or hub repo")
     ap.add_argument("--lora-scale", type=float, default=1.0)
     ap.add_argument("--resume", action="store_true", help="continue from <out>.state.pt")

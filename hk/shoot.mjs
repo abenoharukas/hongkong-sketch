@@ -9,7 +9,7 @@
 // window, so the pieces butt together with no parallax to reconcile.
 
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { serve } from "./serve.mjs";
 
@@ -18,10 +18,13 @@ const arg = (name, dflt = null) => {
   const i = argv.indexOf("--" + name);
   return i >= 0 ? argv[i + 1] : dflt;
 };
+const RESUME = argv.includes("--resume");
 
 const OUT = arg("out", "shots/plate");
 const COLS = parseInt(arg("cols", "6"), 10);
 const ROWS = parseInt(arg("rows", "3"), 10);
+const ROW_START = parseInt(arg("row-start", "0"), 10);
+const ROW_END = parseInt(arg("row-end", String(ROWS)), 10);
 const W = parseInt(arg("w", "1024"), 10);
 const H = parseInt(arg("h", "1024"), 10);
 const PORT = parseInt(arg("port", "9333"), 10);
@@ -35,7 +38,11 @@ if (!KEY) {
   process.exit(1);
 }
 const CHROME =
-  arg("chrome") || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  arg("chrome") ||
+  (process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : "google-chrome");
+const PROXY = arg("proxy", process.env.HTTPS_PROXY || (process.platform === "darwin" ? "http://127.0.0.1:7897" : ""));
 
 const params = new URLSearchParams({
   key: KEY,
@@ -53,6 +60,7 @@ const params = new URLSearchParams({
   overlap: arg("overlap", "0"),
   sse: arg("sse", "4"),
   dist: arg("dist", "20000"),
+  auto0: "0",
 });
 
 const HTTP = parseInt(arg("http", "8123"), 10);
@@ -62,27 +70,35 @@ const url = `http://127.0.0.1:${HTTP}/hk/ortho.html?` + params.toString();
 mkdirSync(OUT, { recursive: true });
 
 const profile = `/tmp/pixel-hk-chrome-${PORT}`;
-const chrome = spawn(
-  CHROME,
-  [
-    "--headless=new",
-    `--remote-debugging-port=${PORT}`,
-    `--user-data-dir=${profile}`,
-    `--window-size=${W},${H}`,
-    "--hide-scrollbars",
-    "--force-device-scale-factor=1",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
-    "--enable-unsafe-swiftshader",
-    "--proxy-server=" + (process.env.HTTPS_PROXY || "http://127.0.0.1:7897"),
-    "--proxy-bypass-list=<-loopback>;127.0.0.1;localhost",
-    "--use-angle=metal",
-    "about:blank",
-  ],
-  { stdio: ["ignore", "ignore", "pipe"] }
-);
+const chromeArgs = [
+  "--headless=new",
+  `--remote-debugging-port=${PORT}`,
+  `--user-data-dir=${profile}`,
+  `--window-size=${W},${H}`,
+  "--hide-scrollbars",
+  "--force-device-scale-factor=1",
+  "--no-first-run",
+  "--no-default-browser-check",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-renderer-backgrounding",
+  "--enable-unsafe-swiftshader",
+  "--ignore-gpu-blocklist",
+];
+if (process.platform === "darwin") {
+  chromeArgs.push("--use-angle=metal");
+} else {
+  chromeArgs.push("--no-sandbox", "--disable-dev-shm-usage", "--enable-webgl");
+  if (arg("gl")) chromeArgs.push("--use-gl=" + arg("gl"));
+  if (arg("angle")) chromeArgs.push("--use-angle=" + arg("angle"));
+}
+if (PROXY) {
+  chromeArgs.push(
+    "--proxy-server=" + PROXY,
+    "--proxy-bypass-list=<-loopback>;127.0.0.1;localhost"
+  );
+}
+chromeArgs.push("about:blank");
+const chrome = spawn(CHROME, chromeArgs, { stdio: ["ignore", "ignore", "pipe"] });
 chrome.stderr.on("data", (d) => {
   const s = d.toString();
   if (/error|fail/i.test(s)) process.stderr.write("[chrome] " + s);
@@ -190,8 +206,12 @@ for (let i = 0; i < 600; i++) {
 }
 
 const t0 = Date.now();
-for (let j = 0; j < ROWS; j++) {
+for (let j = ROW_START; j < ROW_END; j++) {
   for (let i = 0; i < COLS; i++) {
+    const file = `${OUT}/${i}_${j}.png`;
+    if (RESUME && existsSync(file)) {
+      continue;
+    }
     const r = await page.send(
       "Runtime.evaluate",
       {
@@ -202,15 +222,15 @@ for (let j = 0; j < ROWS; j++) {
       900000
     );
     if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails));
+    const st = r.result?.value || {};
     const shot = await page.send("Page.captureScreenshot", {
       format: "png",
       fromSurface: true,
       captureBeyondViewport: false,
     });
-    const file = `${OUT}/${i}_${j}.png`;
     writeFileSync(file, Buffer.from(shot.data, "base64"));
     const secs = ((Date.now() - t0) / 1000).toFixed(0);
-    console.log(`${file}  window ${i},${j}  ${secs}s`);
+    console.log(`${file}  window ${i},${j}  ${secs}s  ms=${st.ms} loaded=${st.loaded} pending=${st.pending} tiles=${st.tiles}`);
   }
 }
 

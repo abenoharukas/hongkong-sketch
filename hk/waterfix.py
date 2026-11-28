@@ -46,8 +46,12 @@ def flat_water(pixels, tol=42, min_area=150000, max_std=9.0):
     mean = ndi.uniform_filter(grey, 7)
     var = np.maximum(ndi.uniform_filter(grey * grey, 7) - mean * mean, 0)
     mask &= np.sqrt(var) < max_std
-    mask = ndi.binary_opening(mask, np.ones((5, 5), bool))
-    mask = ndi.binary_closing(mask, np.ones((5, 5), bool))
+    # Pad before morphological opening/closing so 2px outer frame edges stay clean
+    pad = 4
+    mp = np.pad(mask, ((pad, pad), (pad, pad)), mode="edge")
+    mp = ndi.binary_opening(mp, np.ones((5, 5), bool))
+    mp = ndi.binary_closing(mp, np.ones((5, 5), bool))
+    mask = mp[pad:-pad, pad:-pad]
     lab, n = ndi.label(mask)
     if n:
         sizes = ndi.sum(mask, lab, range(1, n + 1))

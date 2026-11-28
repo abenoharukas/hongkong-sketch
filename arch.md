@@ -29,12 +29,50 @@ near-black offshore, with a hard edge between them. `water_fill()` finds the
 flat, blue-ish regions that reach the frame and paints them one harbour colour,
 keeping boats.
 
-## 2. The repaint
+## 2. The repaint (Current production pipeline: FLUX.2-klein-9B + PixelArt_Redmond)
+
+The production pipeline (`hk/paint_klein.py`, ported from
+[Statecraft-Labs/isometric-cities](https://github.com/Statecraft-Labs/isometric-cities)
+to CUDA `diffusers.Flux2KleinPipeline` for Google Colab GPUs) runs:
+
+- **Base model:** `FLUX.2-klein-9B` (distilled 4-step; on Colab CUDA via `unsloth/FLUX.2-klein-9B`, on Apple Silicon via `mflux-community/flux2-klein-9b-mflux-q4`)
+- **Style LoRA:** `artificialguybr/PIXELART-REDMOND-FLUXKLEIN9B`
+  - File: `[FLUX.2.Klein]PixelArt_Redmond.safetensors`
+  - Revision: `6da3f88529e4be570f445de0a2814cc30c502f9f`
+  - SHA-256: `f7e4fdead5391dea3df8bb03a75b8607c13902bf0b3655bd738a63cf7d7803cb`
+  - Trigger prefix: `Pixel Art, PixArFK.` + full prompt in `hk/caption.txt`
+  - Inference settings: `steps=4`, `guidance_scale=1.0`, `lora_scale=0.7`, `seed=4601 + idx`
+- **Pre-processing:** `hk/build.py --plate-only` (`seam_report` + `water_fill`) → `hk/deshade.py` (lifts harsh dark cast shadows out of the Google 3D Tiles plate before painting).
+- **Large-canvas composition:** Neighbour-aware context infill (`WINDOW=1024`, stride ~800 px, `FEATHER=128` px float32 EDT blend). Each window reads the current canvas crop (already-painted pixel-art neighbours + unpainted deshaded plate), so style and geometry continue seamlessly across windows. `prompt_embeds` is computed once and the text encoder is unloaded before the window loop.
+- **Post-processing:** `hk/finish.py` (`local_ink`, softening dark ink edges to local material tones) → `hk/waterfix.py` (restoring spotless flat harbour water while keeping boats/piers) → `hk/landfix.py` (removing any hallucinated inland ponds using neighbouring foliage).
+- **Colab GPU execution:** Driven via official `google-colab-cli` (`colab new -s hk --gpu L4` / `A100` / `G4`, `colab upload`, `colab exec`, `colab download`, `colab stop`). On NVIDIA L4 (22 GB VRAM), each 1024×1024 window takes ~16–32 s (~15–25× faster than local Apple Silicon), with per-window checkpointing (`--resume`).
+
+```bash
+# 1. Base render (Google Photorealistic 3D Tiles, skipLevelOfDetail=false, sse=2)
+node --env-file=.env hk/shoot.mjs --out hk/source/plate-v2 --cols 12 --rows 9 \
+  --w 1024 --h 1024 --mpp 0.50 --sse 2 --lon 114.1670 --lat 22.2905 --az -15 --tilt 45 --resume
+.venv/bin/python hk/build.py --plate hk/source/plate-v2 --out-plate hk/plate-v2-raw.png --plate-only
+.venv/bin/python hk/deshade.py --plate hk/plate-v2-raw.png --out hk/plate-v2.png
+
+# 2. Repaint on Colab GPU (FLUX.2-klein-9B + PixelArt_Redmond LoRA, resumable)
+python3 hk/paint_klein.py --plate hk/plate-v2.png --out hk/art-raw.png --work work_v2 --resume
+
+# 3. Post-process & cut Deep Zoom tiles
+python3 hk/finish.py hk/art-raw.png --out hk/art-fin.png
+python3 hk/waterfix.py hk/art-fin.png --source hk/plate-v2.png --out hk/art-wf.png
+python3 hk/landfix.py hk/art-wf.png --source hk/plate-v2.png --out hk/art.png
+.venv/bin/python hk/build.py --plate hk/source/plate-v2 --redraw hk/art.png
+```
+
+---
+
+### Earlier pipeline (v1): Qwen-Image-2.1-Turbo + MultiDiffusion
 
 `hk/multidiff_qwen.py` runs **Qwen-Image-2.1-Turbo** (20B, flow matching) with the
 pixel-art LoRA `handful/mndf-pixel-qwen-image-2.1` fused into the transformer,
 following
 [How Isometric Pixel City Was Made](https://www.yadongxie.com/blog/how-pixel-singapore-was-made).
+(Kept for reference; superseded in visual quality and speed by `FLUX.2-klein-9B + PixelArt_Redmond` above.)
 The LoRA is a style weight. It does not take the plate as input. The plate is
 conditioning, and the transformer does the painting.
 

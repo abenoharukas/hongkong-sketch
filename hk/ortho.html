@@ -85,7 +85,8 @@ const tilesetReady = Cesium.Cesium3DTileset.fromUrl(
   {
     maximumScreenSpaceError: S.sse,
     skipLevelOfDetail: false,
-    maximumMemoryUsage: 8192,
+    cacheBytes: 2 * 1024 * 1024 * 1024,
+    maximumCacheOverflowBytes: 1024 * 1024 * 1024,
     showCreditsOnScreen: false,
   }
 ).then((t) => {
@@ -161,28 +162,34 @@ async function settle() {
   let still = 0;
   let lastCount = -1;
   let sawTiles = false;
-  for (let n = 0; n < 1200; n++) {
-    viewer.resize();
+  viewer.resize();
+  const tStart = performance.now();
+  for (let n = 0; n < 600; n++) {
     scene.render();
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 250));
     if (!tileset) continue;
-    const loading = tileset.statistics.numberOfTilesLoading;
-    const total = tileset.statistics.numberOfTilesTotal;
+    const st = tileset.statistics;
+    const loading = (st.numberOfPendingRequests || 0) + (st.numberOfTilesProcessing || 0);
+    const total = st.numberOfTilesTotal;
     if (total > 0) sawTiles = true;
     if (sawTiles && tileset.tilesLoaded && loading === 0 && total === lastCount) {
-      still += 50;
+      still += 250;
     } else {
       still = 0;
     }
     lastCount = total;
-    if (still >= 1500) break;
+    if (still >= 1000) break;
   }
   for (let n = 0; n < frames; n++) {
-    viewer.resize();
     scene.render();
     await new Promise((r) => requestAnimationFrame(() => r()));
   }
-  return { tiles: tileset ? tileset.statistics.numberOfTilesTotal : 0 };
+  return {
+    tiles: tileset ? tileset.statistics.numberOfTilesTotal : 0,
+    loaded: tileset ? !!tileset.tilesLoaded : false,
+    pending: tileset ? (tileset.statistics.numberOfPendingRequests || 0) : -1,
+    ms: Math.round(performance.now() - tStart),
+  };
 }
 
 async function shoot(i, j) {
@@ -200,10 +207,12 @@ function fit() {
   viewer.render();
 }
 // Headless pages can have requestAnimationFrame throttled, which would stop
-// Cesium's own loop before it ever asks for a tile. Drive frames from a timer.
+// Cesium's own loop before it ever asks for a tile. Drive frames from a timer
+// only when shoot() is not actively driving renders.
 setInterval(() => {
-  try { viewer.resize(); scene.render(); } catch (e) { window.__errs.push(String(e)); }
-}, 120);
+  if (pending) return;
+  try { scene.render(); } catch (e) { window.__errs.push(String(e)); }
+}, 1000);
 window.addEventListener("resize", fit);
 setTimeout(fit, 200);
 setTimeout(fit, 1200);
@@ -231,7 +240,8 @@ window.__plate = {
   },
 };
 (async () => {
-  await shoot(0, 0);
+  await tilesetReady;
+  if (q.get("auto0") !== "0") await shoot(0, 0);
   window.__ready = true;
 })();
 </script>

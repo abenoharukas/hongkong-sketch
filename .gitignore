@@ -7,17 +7,25 @@ __pycache__/
 .env
 hk/key.js
 
-# 48 MB 的整幅底图（由 hk/source/plate 的 24 个窗口拼出来，可随时重建）
+# 整幅拼接大图与中间产物（本地已全面瓦片化存储：hk/tiles/ 与 hk/plate-tiles/，需要整图可用 build.py --reconstruct 还原）
+hk/art.png
+hk/art-v1.png
+hk/art-v2.png
+hk/art-v2-raw.png
+hk/art-v2-wf.png
 hk/plate.png
-hk/redraw-clean.png
-
-# 中间产物与预览（可由底图重算，别塞进仓库）
+hk/plate-v2.png
+hk/plate-v2-raw.png
 hk/plate-flat.png
 hk/plate-stylised.png
+hk/redraw-clean.png
 hk/flat4096.png
 hk/redraw-flat4096.png
 hk/redraw-qwen.png
 hk/redraw-qwen-raw.png
-hk/art-v1.png
+central_v2_*.png
 hk/preview/
 hk/source/plate05/
+hk/source/plate-v2/
+hk/source/central-v2/
+.wrangler/
